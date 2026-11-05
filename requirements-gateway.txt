@@ -1,0 +1,10 @@
+# Runtime dependencies for the gateway. The moviebox_api library itself is installed from this repo (`pip install .`).
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+httpx>=0.28.1
+pydantic>=2.11.7
+psycopg[binary,pool]>=3.2,<4      # PostgreSQL (production database)
+cryptography>=42                  # encrypts secrets saved through the admin UI (optional feature, tiny dependency)
+redis>=5,<7                       # only imported if the optional Redis integration is enabled
+# dev/test
+pytest>=8.4.1
