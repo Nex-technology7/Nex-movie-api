@@ -25,7 +25,7 @@ class OAuthError(Exception):
 
 def safe_next(value: str | None) -> str:
     """Open-redirect guard: only same-site absolute paths."""
-    return value if value and NEXT_RE.match(value) and not value.startswith("//") else "/#/overview"
+    return value if value and NEXT_RE.match(value) and not value.startswith("//") else "/#/dashboard"
 
 
 def begin(store, settings, github, mode: str, uid: str | None, next_path: str | None, now_ts: float) -> tuple[str, str]:
@@ -93,7 +93,7 @@ async def complete(store, settings, github, code: str | None, state: str | None,
                 tx.delete("users", hu["uid"])        # unverified password registration squatting on this address: discard it (pre-hijacking defence)
                 holder = None
             uid = "usr_" + secrets.token_hex(8)
-            user, created = {"uid": uid, "planId": "free", "planSource": "default", "status": "active", "createdAt": now_ts,
+            user, created = {"uid": uid, "status": "active", "createdAt": now_ts,
                              "identities": [{"provider": "github", "id": gid, "login": prof["login"]}]}, True
             tx.set("identities", f"gh_{gid}", {"uid": uid, "login": prof["login"], "linkedAt": now_ts})
         if user.get("status") != "active":

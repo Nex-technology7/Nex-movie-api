@@ -1,6 +1,5 @@
-# Render Blueprint: one Docker web service + one managed PostgreSQL database.
-# Only GitHub sign-in values are prompted at creation. EVERYTHING else (Flutterwave, email, Redis, encryption key) is optional and is
-# deliberately NOT listed: add it later in the dashboard (Environment) or through Admin > Integrations. The site boots without any of it.
+# Render Blueprint: one Docker web service + one managed PostgreSQL database. Free and unlimited API: nothing here involves payments.
+# Only GitHub sign-in values are prompted (and they are optional: email + password sign-up works without them).
 # Verify the database `plan` name against Render's current Postgres plans before applying.
 databases:
   - name: nex-movie-api-db
@@ -27,8 +26,8 @@ services:
       - key: KEY_HASH_PEPPER
         generateValue: true      # secret; do not change once API keys exist (it would invalidate them)
       - key: GITHUB_CLIENT_ID
-        sync: false              # from your GitHub OAuth App (see docs/platform/GITHUB_OAUTH_SETUP.md); may be added after first deploy
+        sync: false              # OPTIONAL: GitHub OAuth App (docs/platform/GITHUB_OAUTH_SETUP.md)
       - key: GITHUB_CLIENT_SECRET
-        sync: false
+        sync: false              # OPTIONAL
       - key: ADMIN_GITHUB_IDS
-        sync: false              # numeric GitHub user id(s) of the first administrator(s), comma-separated
+        sync: false              # OPTIONAL: numeric GitHub id(s) of administrators. Otherwise run scripts/grant_admin.py

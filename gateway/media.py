@@ -28,7 +28,7 @@ def label(res: int) -> str:
 
 
 def parse_quality(q: str | None):
-    """-> ('best'|'worst'|'res', value). 'auto' and empty mean best-within-plan."""
+    """-> ('best'|'worst'|'res', value). 'auto' and empty mean best available."""
     v = (q or "best").strip().lower().replace(" ", "")
     if v in ("best", "auto", "highest", ""):
         return "best", None
@@ -122,25 +122,19 @@ def public_option(o: dict) -> dict:
     return {k: v for k, v in o.items() if not k.startswith("_")}
 
 
-def select(options: list[dict], quality: str | None, max_res: int):
-    """Pick an option honouring the plan cap. Raises MediaError with the available list instead of silently substituting."""
+def select(options: list[dict], quality: str | None):
+    """Pick an option. Nothing is capped by account type: every resolution the provider offers is allowed. Raises MediaError with the
+    available list instead of silently substituting a different quality."""
     if not options:
         raise MediaError(404, "media_unavailable", "The provider returned no playable files for this title.")
     kind, want = parse_quality(quality)
-    allowed = [o for o in options if o["resolution"] <= max_res]
     avail = [public_option(o) for o in options]
     if kind == "res":
         hit = next((o for o in options if o["resolution"] == want), None)
         if hit is None:
             raise MediaError(404, "quality_unavailable", f"{label(want)} is not available for this title.", {"available": [o["quality"] for o in options], "options": avail})
-        if hit["resolution"] > max_res:
-            raise MediaError(403, "quality_restricted", f"Your plan allows up to {label(max_res)}; {label(want)} requires a higher plan.",
-                             {"maxQuality": label(max_res), "allowed": [o["quality"] for o in allowed], "available": [o["quality"] for o in options]})
         return hit, False
-    if not allowed:
-        raise MediaError(403, "quality_restricted", f"Every available quality exceeds your plan's limit of {label(max_res)}.",
-                         {"maxQuality": label(max_res), "available": [o["quality"] for o in options]})
-    return (allowed[-1] if kind == "worst" else allowed[0]), True   # options are sorted best-first
+    return (options[-1] if kind == "worst" else options[0]), True   # options are sorted best-first
 
 
 def subtitles(captions: list[dict]) -> list[dict]:
@@ -148,22 +142,21 @@ def subtitles(captions: list[dict]) -> list[dict]:
              "sizeBytes": c.get("size") or None, "delayMs": c.get("delay") or 0} for c in captions]
 
 
+CATEGORIES = ("discovery", "search", "details", "recommendations", "qualities", "stream", "download", "subtitles", "system", "other")
+
+
 def category_for(route: str) -> str:
-    r = route.lower()
-    if r.endswith("/stream"):
-        return "stream"
-    if r.endswith("/download"):
-        return "download"
-    if r.endswith(("/qualities", "/titles/files")):
-        return "qualities"
-    if r.endswith(("/details", "/episodes")):
-        return "details"
-    if any(x in r for x in ("search", "suggestions", "trending", "homepage", "/hot", "popular")):
+    r = route.lower().rstrip("/")
+    for suffix, cat in (("/stream", "stream"), ("/download", "download"), ("/subtitles", "subtitles"), ("/recommendations", "recommendations"),
+                        ("/qualities", "qualities"), ("/titles/files", "qualities"), ("/details", "details"), ("/episodes", "details"),
+                        ("/mirrors", "system"), ("/usage", "system"), ("/status", "system")):
+        if r.endswith(suffix):
+            return cat
+    if any(x in r for x in ("trending", "homepage", "/hot", "popular")):
+        return "discovery"
+    if "search" in r or "suggestions" in r:
         return "search"
     return "other"
-
-
-CATEGORIES = ("search", "details", "qualities", "stream", "download", "other")
 
 
 def is_safe_media_url(url: str) -> bool:
@@ -203,13 +196,13 @@ def stream_candidates(opts: dict) -> list[dict]:
     return sorted(by.values(), key=lambda x: -x["resolution"])
 
 
-def merge_qualities(opts: dict, max_res: int) -> list[dict]:
+def merge_qualities(opts: dict) -> list[dict]:
     res = sorted({o["resolution"] for o in opts["download"]} | {o["resolution"] for o in opts["stream"]}, reverse=True)
     dl = {o["resolution"]: o for o in opts["download"]}
     st = {o["resolution"]: o for o in opts["stream"]}
     out = []
     for r in res:
-        e = {"quality": label(r), "resolution": r, "name": QUALITY_NAMES.get(r), "allowedByPlan": r <= max_res, "streamable": True, "downloadable": r in dl}
+        e = {"quality": label(r), "resolution": r, "name": QUALITY_NAMES.get(r), "streamable": True, "downloadable": r in dl}
         if r in st:
             e["stream"] = {k: v for k, v in public_option(st[r]).items() if k not in ("quality", "resolution", "name", "source")}
         elif r in dl:

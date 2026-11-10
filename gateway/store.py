@@ -14,11 +14,12 @@ from typing import Any
 Where = list[tuple[str, str, Any]]
 OPS = {"==": "=", ">=": ">=", "<=": "<=", ">": ">", "<": "<"}
 FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
-TTL_COLLECTIONS = ("request_logs", "authfail", "sessions", "oauth_states", "webhook_events", "auth_tokens", "proxy_usage")
+TTL_COLLECTIONS = ("request_logs", "authfail", "sessions", "oauth_states", "auth_tokens", "system_events")
 # Expression indexes for the hot lookups (partial per collection). Same SQL on SQLite and PostgreSQL.
-INDEXES = [("api_keys", "hash"), ("api_keys", "uid"), ("request_logs", "uid"), ("request_logs", "ts"), ("users", "emailLower"), ("users", "createdAt"),
-           ("transactions", "uid"), ("transactions", "status"), ("security_events", "uid"), ("plan_history", "uid"), ("sessions", "uid"),
-           ("audit_logs", "ts"), ("request_logs", "category"), ("auth_tokens", "expireAt"), ("proxy_usage", "expireAt"), ("request_logs", "expireAt"), ("sessions", "expireAt"), ("authfail", "expireAt"), ("oauth_states", "expireAt")]
+INDEXES = [("api_keys", "hash"), ("api_keys", "uid"), ("request_logs", "uid"), ("request_logs", "ts"), ("request_logs", "keyId"), ("request_logs", "category"),
+           ("request_logs", "status"), ("request_logs", "expireAt"), ("users", "emailLower"), ("users", "createdAt"), ("users", "lastLoginAt"), ("users", "status"),
+           ("security_events", "uid"), ("sessions", "uid"), ("sessions", "expireAt"), ("audit_logs", "ts"), ("system_events", "ts"), ("system_events", "expireAt"),
+           ("auth_tokens", "expireAt"), ("authfail", "expireAt"), ("oauth_states", "expireAt")]
 
 
 def _check(field: str) -> str:

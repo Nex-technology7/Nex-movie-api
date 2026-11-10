@@ -1,21 +1,18 @@
-# Test report (truthful)
+# Test report: what was and was NOT verified
 
-**Verdict: NOT approved as production-ready.** The authoring sandbox has no network, no Docker and no FastAPI/pydantic/httpx/anyio/pytest/psycopg/redis, so **the pytest suite (131 test functions in `tests/gateway/`) has never been executed**, no HTTP request was ever served, and nothing was tested against the live MovieBox provider, GitHub, Resend, Flutterwave, PostgreSQL or Redis. Payments remain **not approved** (never run with Flutterwave test credentials).
+This build was produced in a sandbox **without FastAPI, httpx, pydantic, uvicorn, psycopg or pytest installed and with no network**, so the
+backend could not be started and the provider could not be contacted. The table is exact about what ran.
 
-## Executed here and passing (real code, real SQLite database; web framework replaced by throwaway stubs)
-| Area | What was verified |
+| Check | Result |
 |---|---|
-| Quality/media logic (`media.py`) | option normalisation from provider-shaped data; one entry per resolution; format & expiry inferred only from the URL; bitrate estimate only for stream files, no fps/audio invented; `best/worst/720p/4k/hd` parsing; unavailable → error listing what exists; above plan → restricted error; plan-capped "best"; stream/download label union; safe filenames (path traversal stripped); SSRF guard (loopback, private, link-local, `file:`, credentials, localhost, IPv6 loopback); single-Range sanitiser; usage categories |
-| Proxy helpers (`proxy.py`) | feature flag default off; concurrent-slot acquire/release/lease expiry; atomic daily byte budget (SQLite + memory) |
-| Email/password (`localauth.py`, `passwords.py`) | scrypt hash/verify, policy, email normalisation; register (email disabled → nothing created); tokens stored **hashed**; weak/invalid input; unverified login blocked; generic errors; verification single-use + expiry; duplicate registration indistinguishable; login throttling; forgot/reset (no enumeration, older link invalidated, sessions revoked, single use); change password revokes sessions |
-| Account security (`oauth.py`) | **pre-hijacking defence** (attacker's unverified registration discarded when owner signs in with GitHub; attacker password dead); verified-email linking of GitHub to a verified local account (one account, no duplicates); registration against a verified address ignored |
-| **Admin bootstrap** | `ADMIN_BOOTSTRAP_EMAIL` grants admin only for a **verified** email; unverified registration → no admin; GitHub username `boss` → no admin; GitHub account whose verified email later matches → admin; suspended → no admin; forged `emailVerified` strings → no admin; nothing persisted |
-| Migration (`migrations.py`) | V1-shaped data upgraded (verified flags, email index); admin-edited plan values preserved while new entitlements/`maxResolution` added; second run is a no-op |
-| Earlier suites re-run | OAuth state/replay/expiry/open-redirect/link/unlink/suspend, sessions (hash-only, idle/absolute expiry), integration manager (disabled by default, encrypted secrets, validate-before-enable), atomic metering (40 threads), billing grant (6 concurrent verifications → 1 grant) |
-| Static | `py_compile` on all Python; `node --check` on `app.js` and `theme.js`; cross-module import check (0 problems); front-end hygiene (no inline script/style, no `innerHTML`, assets referenced exist) |
+| Python syntax of every module (`py_compile`) | Passed |
+| Static cross-module import/name resolution for `gateway/*` | Passed (only `from . import __version__`, which lives in `__init__`, was flagged by the checker and is defined) |
+| Framework-free unit tests (`tests/unit`, 11 tests, stdlib only): key generation/hash/validation, MemoryStore **and** SQLite store CRUD/count/query, statistics aggregation and exact counts, quality selection without plan caps, quality merge, SSRF/Range/category helpers, e-mail-free registration/login/duplicate/weak-password, schema-v3 migration (keys and users preserved, idempotent, purge), TTL cache single-flight, limiter, catalogue shape, no payment/e-mail/Redis code present | **Passed (11/11)** |
+| JavaScript syntax of all 11 front-end modules (`node --check`) | Passed |
+| Front end rendered in real Chromium against a **UI-only mock** (synthetic numbers, the app's real CSP): 16 pages, desktop 1366px light and phone 390px dark; zero JS errors, zero CSP violations, no horizontal overflow; playground send, endpoint switch, theme switch, key-creation modal and docs verified | Passed (layout and client logic only; says nothing about the backend) |
+| Backend startup, DB migration against PostgreSQL, HTTP-level authentication/key/revocation/admin/stat tests, endpoint tests, relay with Range, Docker build, Render deploy | **NOT RUN here.** `tests/gateway/test_free_platform.py` (21 tests) is written for these but has never been executed |
+| Any call to the real MovieBox provider (search, details, episodes, qualities, stream, download, subtitles, recommendations, mirrors) | **NOT TESTED**: no network. The new `recommendations` call and the `detail_path` shortcut (`SearchResultsItem.model_construct`) are the least proven parts; the library classes used are otherwise the ones the previous version already used |
+| Android browser testing | Not done on a device; only Chromium at phone width with touch emulation |
 
-## NOT executed — unverified
-* `pytest tests/gateway` (and `TEST_STORE=sqlite pytest …`): written, **never run**. Includes the new `test_media.py` (qualities, stream, download, series season/episode, redirect, restrictions, expired/unsafe URLs, proxy Range/caps, categories, quota), `test_local_auth.py`, and updated suites. Expect a few fixes.
-* Real streaming/download resolution: `Upstream.media_options` / `episodes` / the `StreamFilesDetail` subclass were never called against the provider. If the provider's stream endpoint is unavailable, the API reports `streamAvailable:false` and still serves direct download files; if both are empty it returns `media_unavailable` — it never returns fake URLs.
-* Proxy over real HTTP (httpx streaming, `Content-Range`, seeking), Range behaviour of the provider CDN.
-* Browser UI (visual QA of the new design, mobile layouts, theme switching), email delivery (Resend), GitHub OAuth round-trip, PostgreSQL driver path, Redis meter, Docker build, Render deploy. No frontend build step exists (vanilla JS/CSS); there is nothing to "build" beyond the static checks above.
+**Run before going live:** `pip install . -r requirements-gateway.txt && pytest tests/gateway -q && python -m unittest discover -s tests/unit`,
+then deploy, register, create a key, and call `/api/v1/search`, `/api/v1/movie/qualities` and `/api/v1/recommendations` once against the real provider.

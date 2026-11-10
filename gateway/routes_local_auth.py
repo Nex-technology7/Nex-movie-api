@@ -1,8 +1,7 @@
-"""Email/password routes. Unauthenticated writes are protected against cross-site abuse (JSON-only bodies + Origin check) and against
-user enumeration (identical responses). All logic lives in localauth.py."""
+"""Email/password routes. Unauthenticated writes are protected against cross-site abuse (JSON-only bodies + Origin check).
+All logic lives in localauth.py. No e-mail service is involved."""
 from __future__ import annotations
 
-import anyio
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
@@ -24,18 +23,6 @@ class RegisterIn(BaseModel):
 
 class LoginIn(BaseModel):
     email: str = Field(max_length=254)
-    password: str = Field(max_length=200)
-
-
-class EmailIn(BaseModel):
-    email: str = Field(max_length=254)
-
-
-class TokenIn(BaseModel):
-    token: str = Field(min_length=20, max_length=100)
-
-
-class ResetIn(TokenIn):
     password: str = Field(max_length=200)
 
 
@@ -64,19 +51,20 @@ def _run(fn, *a):
         raise ApiError(e.status, e.code, e.message, e.details, headers={"Retry-After": str(e.retry_after)} if e.retry_after else None)
 
 
-def _issue(request: Request, s, uid: str, kind: str):
+def _issue(request: Request, s, uid: str, kind: str, status: int = 200):
     ip, dev = _ip(request, s), device_info(request.headers.get("user-agent"))
     token, _csrf = create_session(s.store, s.settings, uid, now(), mask_ip(ip), dev["deviceCategory"])
     security_event(s, uid, kind, mask_ip(ip), dev)
-    r = ok(request, {"signedIn": True})
+    r = ok(request, {"signedIn": True}, status=status)
     r.set_cookie(cookie_name(s.settings), token, max_age=s.settings.session_days * 86400, httponly=True, secure=s.settings.secure_cookies, samesite="lax", path="/")
     return r
 
 
-@router.post("/auth/register", status_code=202, include_in_schema=False)
+@router.post("/auth/register", status_code=201, include_in_schema=False)
 def register(body: RegisterIn, request: Request):
     s = _guard(request)
-    return ok(request, _run(la.register, s.store, s.settings, s.mailer, body.email, body.password, body.name, _ip(request, s), now()), status=202)
+    uid = _run(la.register, s.store, s.settings, body.email, body.password, body.name, _ip(request, s), now())
+    return _issue(request, s, uid, "sign_up_password", 201)
 
 
 @router.post("/auth/login", include_in_schema=False)
@@ -84,32 +72,6 @@ def login(body: LoginIn, request: Request):
     s = _guard(request)
     uid = _run(la.login, s.store, s.settings, body.email, body.password, _ip(request, s), now())
     return _issue(request, s, uid, "sign_in_password")
-
-
-@router.post("/auth/verify-email", include_in_schema=False)
-def verify_email(body: TokenIn, request: Request):
-    s = _guard(request)
-    _run(la.verify_email, s.store, body.token, now())
-    return ok(request, {"verified": True})
-
-
-@router.post("/auth/resend-verification", include_in_schema=False)
-def resend(body: EmailIn, request: Request):
-    s = _guard(request)
-    return ok(request, _run(la.resend_verification, s.store, s.settings, s.mailer, body.email, _ip(request, s), now()))
-
-
-@router.post("/auth/forgot-password", include_in_schema=False)
-def forgot(body: EmailIn, request: Request):
-    s = _guard(request)
-    return ok(request, _run(la.forgot_password, s.store, s.settings, s.mailer, body.email, _ip(request, s), now()))
-
-
-@router.post("/auth/reset-password", include_in_schema=False)
-def reset(body: ResetIn, request: Request):
-    s = _guard(request)
-    _run(la.reset_password, s.store, s.settings, body.token, body.password, now())
-    return ok(request, {"reset": True})
 
 
 @router.post("/api/console/change-password", include_in_schema=False)

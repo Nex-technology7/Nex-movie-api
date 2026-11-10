@@ -1,8 +1,16 @@
-# Database migrations (V1 → V2)
-Automatic, idempotent, run at startup after the database connects (also `python scripts/migrate.py`). No downtime, no data loss; admin plan edits are preserved.
-1. **Users:** `emailVerified` set (true for V1 users that have a GitHub identity **and** an email — V1 only stored GitHub-verified emails; false otherwise); `emailLower` backfilled.
-2. **Unique email index:** `emails/<lowercase>` → uid created for verified users when free.
-3. **Plans:** new entitlements `stream`, `download`, `proxy` and `maxResolution` are **added** to existing plan documents; existing values (including admin edits) are never overwritten.
-4. **New collections** (created on first use): `auth_tokens`, `proxy_usage`, `proxy_slots`; request logs gain `category`/`bytes` fields (older rows show as "other").
-5. Schema version stored in `settings/schema` (`version: 2`).
-**Rollback:** V1 ignores the new fields; to roll back, redeploy V1 (data remains valid).
+# Migrations and upgrading from the paid version
+
+Migrations run at startup (`gateway/migrations.py`) and with `python scripts/migrate.py`. They are idempotent.
+
+**Schema v3 (this release):**
+- Users lose `planId`, `planSource`, `planExpiresAt`, `quotaOverride` (nothing reads them any more).
+- **API keys, sessions, users and request logs are untouched: every existing key keeps working** (key format and hashing are unchanged, so keep `KEY_HASH_PEPPER`).
+- Existing GitHub users keep their accounts; unique-email index documents are created where missing.
+- Legacy billing collections (`plans, subscriptions, transactions, meters, plan_history, webhook_events, proxy_usage, integrations`) are **left in place, dormant**.
+  Because they are financial records, nothing deletes them automatically. When you are sure you no longer need them:
+  `python scripts/migrate.py --purge-billing` (irreversible).
+- Remove the old Flutterwave webhook in your Flutterwave dashboard; this app no longer has `/webhooks/flutterwave`.
+
+**Behaviour changes to be aware of:** email verification and e-mail password reset are gone (no mail dependency). New email/password accounts are
+unverified and sign in immediately; an administrator can issue a temporary password (Admin > Users > Reset password).
+Previously stored API keys keep their old prefix format (`nma_live_…`).

@@ -1,4 +1,4 @@
-"""Shared state, errors, envelopes, plan resolution, audit helpers."""
+"""Shared state, errors, envelopes and audit helpers."""
 from __future__ import annotations
 
 import hashlib
@@ -6,13 +6,12 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from .config import Settings
-from .plans import DEFAULT_PLAN_ID
 
 
 class ApiError(Exception):
@@ -22,45 +21,16 @@ class ApiError(Exception):
 
 @dataclass
 class AppState:
-    """Everything is optional at construction: a missing database/integration never prevents the app from starting."""
+    """Everything is optional at construction: a missing database never prevents the app from starting."""
     settings: Settings
     store: Any = None                 # None => setup-required mode (public site still works)
     upstream: Any = None
     github: Any = None
-    integrations: Any = None
-    mailer: Any = None
-    flw_override: Any = None          # tests inject a fake Flutterwave client
-    meter_override: Any = None        # tests may inject a meter
+    cache: Any = None                 # in-process TTL cache for catalogue data
+    limiter: Any = None               # in-process anti-abuse limiter
     db_error: str | None = None
-    _redis: Any = None
-    _redis_url: str | None = None
-
-    def flw(self):
-        """Flutterwave client built from the CURRENT integration config; None unless the integration is active."""
-        if self.flw_override is not None:
-            return self.flw_override if (self.integrations is None or self.integrations.active("flutterwave")) else None
-        if self.integrations is None or not self.integrations.active("flutterwave"):
-            return None
-        from .billing import FlutterwaveClient
-        return FlutterwaveClient(self.integrations.config("flutterwave"))
-
-    def payments_active(self) -> bool:
-        return self.flw() is not None
-
-    @property
-    def meter(self):
-        from .meter import RedisMeter, StoreMeter
-        if self.meter_override is not None:
-            return self.meter_override
-        if self.integrations is not None and self.integrations.active("redis"):
-            url = self.integrations.config("redis").get("REDIS_URL")
-            try:
-                if self._redis is None or self._redis_url != url:
-                    self._redis, self._redis_url = RedisMeter(url), url
-                return self._redis
-            except Exception:
-                pass  # fall back to the database meter
-        return StoreMeter(self.store)
+    started_at: float = 0.0
+    internal_secret: str = ""         # per-process secret for the playground's in-process calls (never leaves the server)
 
 
 def now() -> float:
@@ -98,36 +68,17 @@ def record_failure(state: AppState, bucket: str, ip: str, limit: int = 30, windo
         raise ApiError(429, "too_many_failed_attempts", "Too many failed attempts. Try again shortly.", headers={"Retry-After": str(window)})
 
 
-def month_key(ts: float | None = None) -> str:
-    return time.strftime("%Y%m", time.gmtime(ts or now()))
-
-
-def month_reset_ts(ts: float | None = None) -> int:
-    g = time.gmtime(ts or now())
-    y, m = (g.tm_year + 1, 1) if g.tm_mon == 12 else (g.tm_year, g.tm_mon + 1)
-    import calendar
-
-    return calendar.timegm((y, m, 1, 0, 0, 0))
-
-
-def effective_plan(store, user: dict) -> dict:
-    """Plan expiry downgrades to Free at read time. Per-user quota override applies to monthly quota only."""
-    pid = user.get("planId") or DEFAULT_PLAN_ID
-    exp = user.get("planExpiresAt")
-    expired = bool(exp and exp < now())
-    if expired:
-        pid = DEFAULT_PLAN_ID
-    plan = store.get("plans", pid) or store.get("plans", DEFAULT_PLAN_ID)
-    plan = dict(plan)
-    override = None if expired else user.get("quotaOverride")
-    if override:
-        plan["monthlyQuota"] = int(override)
-    plan["expired"] = expired
-    return plan
-
-
 def audit(state: AppState, actor: str, action: str, target: str | None, meta: dict | None = None):
     state.store.set("audit_logs", new_id("aud"), {"actor": actor, "action": action, "target": target, "ts": now(), "meta": meta or {}})
+
+
+def system_event(state: AppState, level: str, kind: str, message: str):
+    """Operational events shown in Admin > System (startup, migrations, database/upstream state changes). No personal data."""
+    try:
+        if state.store is not None:
+            state.store.set("system_events", new_id("evt"), {"level": level, "kind": kind, "message": message[:300], "ts": now(), "expireAt": now() + 30 * 86400})
+    except Exception:  # an event must never break a request
+        pass
 
 
 def security_event(state: AppState, uid: str, kind: str, masked_ip: str, device: dict):
@@ -140,18 +91,17 @@ def public_key(k: dict) -> dict:
 
 
 def public_user(u: dict) -> dict:
-    return {f: u.get(f) for f in ("uid", "email", "emailVerified", "displayName", "photoURL", "role", "planId", "planSource", "planExpiresAt", "quotaOverride",
-                                  "status", "createdAt", "lastLoginAt", "lastMaskedIp", "lastDeviceCategory", "lastBrowser")}
+    return {f: u.get(f) for f in ("uid", "email", "emailVerified", "displayName", "photoURL", "role", "status", "createdAt", "lastLoginAt", "lastMaskedIp",
+                                  "lastDeviceCategory", "lastBrowser")}
 
 
 def purge_user(state: AppState, uid: str):
-    """Delete personal data. Payment records are RETAINED for accounting but stripped of the email address."""
-    for col in ("api_keys", "request_logs", "security_events", "plan_history", "sessions"):
+    """Delete personal data: keys, request logs, security events, sessions, identities and the account itself."""
+    for col in ("api_keys", "request_logs", "security_events", "sessions"):
         state.store.delete_where(col, [("uid", "==", uid)])
     u = state.store.get("users", uid) or {}
     for i in u.get("identities", []):
         state.store.delete("identities", f"gh_{i['id']}")
-    for t in state.store.query("transactions", [("uid", "==", uid)], limit=500):
-        state.store.update("transactions", t["txRef"], {"email": None, "uidDeleted": True})
-    for col in ("subscriptions", "meters", "users"):
-        state.store.delete(col, uid)
+    if u.get("emailLower"):
+        state.store.delete("emails", u["emailLower"])
+    state.store.delete("users", uid)

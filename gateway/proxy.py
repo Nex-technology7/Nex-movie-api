@@ -1,7 +1,8 @@
-"""OPTIONAL media proxy (disabled by default; needs the admin feature switch AND the plan entitlement `proxy`).
-Prefer the direct provider URL or `mode=redirect`: they cost this server no bandwidth. The proxy exists for clients that cannot reach the
-provider CDN directly. It never fetches a user-supplied URL (only URLs the provider returned in the same request), forwards a single
-validated Range, caps bytes per request / per day / concurrent streams per account, and never follows redirects to unsafe hosts."""
+"""Media relay (mode=proxy) for clients that cannot reach the provider CDN directly. Available to every account; there is no bandwidth
+quota. It never fetches a user-supplied URL (only URLs the provider returned in the same request), forwards one validated Range
+(so seeking and resumable downloads work wherever the CDN supports Range), refuses unsafe hosts, streams in 64 KiB chunks (never buffers
+a file in memory) and keeps a bounded number of simultaneous relays per key purely to protect the server. Prefer mode=json / redirect:
+they cost this server no bandwidth."""
 from __future__ import annotations
 
 import secrets
@@ -14,58 +15,60 @@ from .media import MIME, clean_range, is_safe_media_url
 
 LEASE = 6 * 3600
 CHUNK = 64 * 1024
-FLUSH = 8 * 1024 * 1024
+_CLIENTS: dict[int, httpx.AsyncClient] = {}
 
 
-def feature_enabled(store, name: str = "media_proxy") -> bool:
-    return bool(((store.get("settings", f"feature_{name}") if store else None) or {}).get("enabled") is True)
+def shared_client(timeout: float, transport=None) -> httpx.AsyncClient:
+    """One pooled client per process (keep-alive connections to the CDN). Tests may inject a transport."""
+    key = id(transport) if transport is not None else 0
+    c = _CLIENTS.get(key)
+    if c is None or c.is_closed:
+        c = httpx.AsyncClient(timeout=httpx.Timeout(timeout, read=60), follow_redirects=False, transport=transport,
+                              limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30))
+        _CLIENTS[key] = c
+    return c
 
 
-def day_key(uid: str, ts: float | None = None) -> str:
-    return f"{uid}_{time.strftime('%Y%m%d', time.gmtime(ts or time.time()))}"
+async def close_clients():
+    for c in list(_CLIENTS.values()):
+        await c.aclose()
+    _CLIENTS.clear()
 
 
-def bytes_today(store, uid: str) -> int:
-    return int((store.get("proxy_usage", day_key(uid)) or {}).get("bytes", 0))
-
-
-def acquire_slot(store, uid: str, limit: int, now_ts: float | None = None) -> str | None:
+def acquire_slot(store, uid_or_key: str, limit: int, now_ts: float | None = None) -> str | None:
+    """Reserve one simultaneous-relay slot (anti-abuse). limit <= 0 means unlimited."""
     now_ts, token = now_ts or time.time(), secrets.token_hex(8)
+    if limit <= 0:
+        return token
 
     def fn(tx):
-        d = tx.get("proxy_slots", uid) or {}
+        d = tx.get("proxy_slots", uid_or_key) or {}
         slots = {t: e for t, e in (d.get("slots") or {}).items() if e > now_ts}
         if len(slots) >= limit:
             return None
         slots[token] = now_ts + LEASE
-        tx.set("proxy_slots", uid, {"slots": slots})
+        tx.set("proxy_slots", uid_or_key, {"slots": slots})
         return token
     return store.transact(fn)
 
 
-def release_slot(store, uid: str, token: str) -> None:
+def release_slot(store, uid_or_key: str, token: str) -> None:
     def fn(tx):
-        d = tx.get("proxy_slots", uid) or {}
-        (d.get("slots") or {}).pop(token, None)
-        tx.set("proxy_slots", uid, d)
+        d = tx.get("proxy_slots", uid_or_key)
+        if d:
+            (d.get("slots") or {}).pop(token, None)
+            tx.set("proxy_slots", uid_or_key, d)
     store.transact(fn)
 
 
-def add_bytes(store, uid: str, n: int, daily_limit: int | None) -> bool:
-    """Atomically add served bytes. Returns False when the daily budget is exhausted (caller stops the stream)."""
-    if n <= 0:
-        return True
-    ok, _ = store.incr("proxy_usage", day_key(uid), "bytes", n, daily_limit, {"uid": uid, "expireAt": time.time() + 3 * 86400})
-    return ok
-
-
 async def open_upstream(url: str, range_header: str | None, timeout: float, transport=None, hops: int = 3):
-    """Open the provider URL as a stream. Returns (response, client). Raises ApiError for unsafe/expired/unavailable sources."""
-    headers = {"User-Agent": "nex-movie-api/2", "Accept": "*/*"}
+    """Open the provider URL as a stream. Returns the response. Raises ApiError for unsafe/expired/unavailable sources
+    (410 `source_expired` is the caller's cue to refresh the provider metadata and retry with a fresh URL)."""
+    headers = {"User-Agent": "nex-movie-api/3", "Accept": "*/*"}
     rng = clean_range(range_header)
     if rng:
         headers["Range"] = rng
-    client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, read=60), follow_redirects=False, transport=transport)
+    client = shared_client(timeout, transport)
     try:
         for _ in range(hops + 1):
             if not is_safe_media_url(url):
@@ -80,60 +83,45 @@ async def open_upstream(url: str, range_header: str | None, timeout: float, tran
             raise ApiError(502, "too_many_redirects", "The provider redirected too many times.")
         if resp.status_code in (401, 403, 404, 410):
             await resp.aclose()
-            raise ApiError(410, "source_expired", "The provider no longer serves this file (the URL expired or was revoked). Request a fresh URL and retry.")
+            raise ApiError(410, "source_expired", "The provider no longer serves this file (the URL expired or was revoked).")
         if resp.status_code == 416:
             await resp.aclose()
             raise ApiError(416, "range_not_satisfiable", "The requested byte range cannot be satisfied.")
         if resp.status_code not in (200, 206):
             await resp.aclose()
             raise ApiError(502, "upstream_unavailable", f"The provider answered HTTP {resp.status_code}.")
-        return resp, client
+        return resp
     except ApiError:
-        await client.aclose()
         raise
     except httpx.TimeoutException:
-        await client.aclose()
         raise ApiError(504, "upstream_timeout", "The provider timed out.")
     except httpx.HTTPError:
-        await client.aclose()
         raise ApiError(502, "upstream_unavailable", "The provider could not be reached.")
 
 
-def response_headers(resp, ext: str | None, filename: str | None, cap_hit_possible: bool) -> dict:
+def response_headers(resp, ext: str | None, filename: str | None) -> dict:
+    """Preserve the headers a player/downloader needs (range, length, type, validators); add a safe download filename."""
     h = {"Content-Type": resp.headers.get("content-type") or MIME.get(ext or "", "application/octet-stream"), "Cache-Control": "private, no-store",
          "X-Content-Type-Options": "nosniff", "Accept-Ranges": resp.headers.get("accept-ranges", "bytes" if resp.status_code == 206 else "none")}
-    if resp.headers.get("content-range"):
-        h["Content-Range"] = resp.headers["content-range"]
-    if resp.headers.get("content-length") and not cap_hit_possible:
-        h["Content-Length"] = resp.headers["content-length"]
+    for src, dst in (("content-range", "Content-Range"), ("content-length", "Content-Length"), ("etag", "ETag"), ("last-modified", "Last-Modified")):
+        if resp.headers.get(src):
+            h[dst] = resp.headers[src]
     if filename:
         h["Content-Disposition"] = f'attachment; filename="{filename}"'
     return h
 
 
-async def stream_body(resp, client, store, uid: str, token: str, cap: int, daily_limit: int, on_done):
-    """Async generator: relays chunks, meters bytes in batches, stops at the per-request cap or the daily budget, always cleans up."""
+async def stream_body(resp, store, uid_or_key: str, token: str, on_done):
+    """Async generator: relays chunks, always releases the slot and closes the upstream response, reports bytes sent."""
     import anyio
-    sent = pending = 0
+    sent = 0
     try:
         async for chunk in resp.aiter_raw(CHUNK):
-            if sent + len(chunk) > cap:
-                chunk = chunk[: cap - sent]
             sent += len(chunk)
-            pending += len(chunk)
             yield chunk
-            if pending >= FLUSH:
-                allowed = await anyio.to_thread.run_sync(add_bytes, store, uid, pending, daily_limit)
-                pending = 0
-                if not allowed:
-                    break
-            if sent >= cap:
-                break
     finally:
         try:
-            await anyio.to_thread.run_sync(add_bytes, store, uid, pending, None)
-            await anyio.to_thread.run_sync(release_slot, store, uid, token)
+            await anyio.to_thread.run_sync(release_slot, store, uid_or_key, token)
             await anyio.to_thread.run_sync(on_done, sent)
         finally:
             await resp.aclose()
-            await client.aclose()

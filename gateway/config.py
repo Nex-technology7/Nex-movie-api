@@ -1,5 +1,6 @@
 """Environment-driven settings. EVERYTHING is optional at process level: a missing value never stops the app from starting.
-Missing values only disable the feature that needs them (and the UI says so). No fake credentials, no insecure fallback secrets."""
+Missing values only disable the feature that needs them (and the UI says so). No fake credentials, no insecure fallback secrets.
+There are no payment, e-mail or cache-server settings: the platform is free and has no mandatory third-party service."""
 from __future__ import annotations
 
 import os
@@ -35,23 +36,24 @@ class Settings:
     github_client_secret: str = field(default_factory=lambda: os.getenv("GITHUB_CLIENT_SECRET", ""))
     admin_github_ids: list[str] = field(default_factory=lambda: _list("ADMIN_GITHUB_IDS"))
     admin_github_logins: list[str] = field(default_factory=lambda: [x.lower() for x in _list("ADMIN_GITHUB_LOGINS")])
+    admin_bootstrap_emails: list[str] = field(default_factory=lambda: [x.lower() for x in _list("ADMIN_BOOTSTRAP_EMAIL")])
     _public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "") or os.getenv("RENDER_EXTERNAL_URL", ""))
+    key_hash_pepper: str = field(default_factory=lambda: os.getenv("KEY_HASH_PEPPER", ""))
     # ---- hardening knobs with safe defaults ----
     allowed_origins: list[str] = field(default_factory=lambda: _list("ALLOWED_ORIGINS"))
     trusted_proxy_hops: int = field(default_factory=lambda: _int("TRUSTED_PROXY_HOPS", 1))
     upstream_timeout: float = field(default_factory=lambda: _float("UPSTREAM_TIMEOUT_SECONDS", 20))
-    log_retention_days: int = field(default_factory=lambda: _int("LOG_RETENTION_DAYS", 30))
+    log_retention_days: int = field(default_factory=lambda: _int("LOG_RETENTION_DAYS", 90))
     max_body_bytes: int = field(default_factory=lambda: _int("MAX_BODY_BYTES", 65536))
     session_days: int = field(default_factory=lambda: _int("SESSION_DAYS", 7))
     session_idle_hours: int = field(default_factory=lambda: _int("SESSION_IDLE_HOURS", 24))
-    admin_bootstrap_emails: list[str] = field(default_factory=lambda: [x.lower() for x in _list("ADMIN_BOOTSTRAP_EMAIL")])
-    proxy_max_bytes_per_request: int = field(default_factory=lambda: _int("PROXY_MAX_BYTES_PER_REQUEST", 4 * 1024**3))
-    proxy_daily_bytes_per_account: int = field(default_factory=lambda: _int("PROXY_DAILY_BYTES_PER_ACCOUNT", 10 * 1024**3))
-    proxy_concurrent_per_account: int = field(default_factory=lambda: _int("PROXY_CONCURRENT_PER_ACCOUNT", 1))
-    media_cache_seconds: int = field(default_factory=lambda: _int("MEDIA_CACHE_SECONDS", 120))
     password_min_length: int = field(default_factory=lambda: _int("PASSWORD_MIN_LENGTH", 10))
-    key_hash_pepper: str = field(default_factory=lambda: os.getenv("KEY_HASH_PEPPER", ""))
-    settings_encryption_key: str = field(default_factory=lambda: os.getenv("SETTINGS_ENCRYPTION_KEY", ""))
+    # ---- anti-abuse (infrastructure protection, NOT quotas). Very high defaults; 0 disables. Counted per instance, in memory. ----
+    abuse_burst_per_key: int = field(default_factory=lambda: _int("ABUSE_BURST_PER_KEY_PER_MINUTE", 600))
+    abuse_proxy_streams_per_key: int = field(default_factory=lambda: _int("ABUSE_PROXY_STREAMS_PER_KEY", 6))
+    # ---- caching (seconds). Catalogue data only; stream/download URLs are never cached beyond MEDIA_CACHE_SECONDS ----
+    catalogue_cache_seconds: int = field(default_factory=lambda: _int("CATALOGUE_CACHE_SECONDS", 300))
+    media_cache_seconds: int = field(default_factory=lambda: _int("MEDIA_CACHE_SECONDS", 60))
 
     @property
     def public_base_url(self) -> str:
@@ -72,11 +74,3 @@ class Settings:
     @property
     def database_configured(self) -> bool:
         return bool(self.database_url or self.sqlite_path or self.store_backend == "memory")
-
-
-# Optional-integration environment variables. Each integration reads these ONLY if present; absent = integration disabled.
-INTEGRATION_ENV = {
-    "flutterwave": {"FLW_SECRET_KEY": True, "FLW_SECRET_HASH": True, "FLW_PUBLIC_KEY": False, "FLW_PAYMENT_OPTIONS": False, "FLW_BASE_URL": False},
-    "email": {"RESEND_API_KEY": True, "EMAIL_FROM": False},
-    "redis": {"REDIS_URL": True},
-}  # name -> is_secret

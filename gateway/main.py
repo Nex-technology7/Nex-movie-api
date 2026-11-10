@@ -1,10 +1,11 @@
-"""Nex Movie API: application factory. Starts with ZERO configuration: the website, docs and health checks work with no database,
-no GitHub app, and no optional integration. Features that lack configuration report 'not configured' instead of failing.
-Binds 0.0.0.0:$PORT (see Dockerfile)."""
+"""Nex Movie API: application factory. Starts with ZERO configuration: the website, docs and health checks work with no database and no
+GitHub app. Features that lack configuration report 'not configured' instead of failing. Binds 0.0.0.0:$PORT (see Dockerfile).
+The platform is free and unlimited: there is no payment, plan, quota or e-mail code in this application."""
 from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import threading
 import time
 import uuid
@@ -20,20 +21,19 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .cache import SlidingLimiter, TTLCache
 from .config import Settings
-from .core import ApiError, AppState, err_response, now, ok
+from .core import ApiError, AppState, err_response, now, ok, system_event
 from .github import GitHubClient
-from .integrations import IntegrationManager
-from .mailer import ResendMailer
 from .migrations import run_migrations
-from .plans import DEFAULT_PLANS, seed_plans
+from .proxy import close_clients
 from .routes_admin import router as admin_router
 from .routes_auth import router as auth_router
-from .routes_billing import router as billing_router
 from .routes_console import router as console_router
 from .routes_local_auth import router as local_auth_router
 from .routes_media import router as media_router
 from .routes_public import router as public_router
+from .routes_site import router as site_router
 from .store import build_store
 from .upstream import Upstream
 
@@ -45,10 +45,9 @@ _connect_lock, RETRY_SECONDS = threading.Lock(), 10
 
 
 def build_state(settings: Settings) -> AppState:
-    st = AppState(settings=settings, upstream=Upstream(settings.upstream_timeout), github=GitHubClient(settings))
-    st.integrations = IntegrationManager(settings, lambda: st.store)
-    st.mailer = ResendMailer(st.integrations)
-    return st
+    cache = TTLCache(512)
+    return AppState(settings=settings, upstream=Upstream(settings.upstream_timeout, cache, settings.catalogue_cache_seconds), github=GitHubClient(settings), cache=cache,
+                    limiter=SlidingLimiter(), started_at=now(), internal_secret=secrets.token_hex(32))
 
 
 def connect_store(state: AppState) -> bool:
@@ -61,8 +60,9 @@ def connect_store(state: AppState) -> bool:
         try:
             store = build_store(state.settings)
             if store is not None:
-                run_migrations(store)  # idempotent: seeds/merges plans without overwriting edits, upgrades user records
+                stats = run_migrations(store)  # idempotent and non-destructive
                 state.store, state.db_error = store, None
+                system_event(state, "info", "startup", f"Database connected; schema v{stats['to']} (users updated: {stats['usersUpdated']}).")
         except Exception as e:  # never log the URL (it contains credentials)
             state.db_error = type(e).__name__
             log.warning("database connection failed: %s", state.db_error)
@@ -70,15 +70,14 @@ def connect_store(state: AppState) -> bool:
 
 
 async def _maintenance(app: FastAPI):
+    """Background cleanup: expired sessions, logs past retention, auth counters, old system events."""
     state: AppState = app.state.gw
-    first = True
     while True:
         try:
             if state.store is not None:
-                await anyio.to_thread.run_sync(state.store.purge, now())
-                if first:
-                    await anyio.to_thread.run_sync(state.integrations.validate_env_in_background)
-                    first = False
+                n = await anyio.to_thread.run_sync(state.store.purge, now())
+                if n:
+                    log.info("maintenance purged %s expired rows", n)
         except Exception:
             log.warning("maintenance cycle failed", exc_info=False)
         await asyncio.sleep(600)
@@ -95,27 +94,28 @@ def create_app(state: AppState | None = None) -> FastAPI:
         task = asyncio.create_task(_maintenance(app))
         yield
         task.cancel()
+        await close_clients()
         if app.state.gw.store is not None:
             app.state.gw.store.close()
 
     app = FastAPI(title="Nex Movie API", version=__version__, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.gw = state
     if state:
-        if state.integrations is None:
-            state.integrations = IntegrationManager(settings, lambda: state.store)
-        if state.mailer is None:
-            state.mailer = ResendMailer(state.integrations)
+        state.cache = state.cache or TTLCache(512)
+        state.limiter = state.limiter or SlidingLimiter()
+        state.started_at = state.started_at or now()
+        state.internal_secret = state.internal_secret or secrets.token_hex(32)
         if state.github is None:
             state.github = GitHubClient(settings)
         if state.upstream is None:
-            state.upstream = Upstream(settings.upstream_timeout)
+            state.upstream = Upstream(settings.upstream_timeout, state.cache, settings.catalogue_cache_seconds)
         if state.store is not None:
             run_migrations(state.store)
 
     if settings.allowed_origins:
-        app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_methods=["GET", "POST", "PUT", "DELETE"],
-                           allow_headers=["Content-Type", "X-API-Key", "X-CSRF-Token"],
-                           expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "X-Quota-Limit", "X-Quota-Remaining", "X-Quota-Reset", "Retry-After"])
+        app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                           allow_headers=["Content-Type", "X-API-Key", "Authorization", "Range", "X-CSRF-Token"],
+                           expose_headers=["Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition", "X-Request-Id", "Retry-After"])
 
     @app.middleware("http")
     async def base_middleware(request: Request, call_next):
@@ -137,8 +137,11 @@ def create_app(state: AppState | None = None) -> FastAPI:
                              "Permissions-Policy": "geolocation=(), camera=(), microphone=()", "Cross-Origin-Opener-Policy": "same-origin"})
         if settings.secure_cookies:
             resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        if request.url.path.startswith(("/api/", "/auth/")):
+        path = request.url.path
+        if path.startswith(("/api/", "/auth/")):
             resp.headers.setdefault("Cache-Control", "no-store")
+        elif path.endswith((".js", ".css", ".html")) or path == "/":
+            resp.headers.setdefault("Cache-Control", "no-cache")    # always revalidate (ETag) so a redeploy shows immediately
         return resp
 
     @app.exception_handler(ApiError)
@@ -154,11 +157,6 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def _404(request, e):
         return err_response(request, ApiError(404, "not_found", "Resource not found."))
 
-    def db_state(gw: AppState) -> str:
-        if gw.store is not None:
-            return "connected"
-        return "unreachable" if settings.database_configured else "not configured"
-
     @app.get("/health", include_in_schema=False)
     def health():
         """Liveness: always 200 while the process serves requests. Use this for Render's healthCheckPath."""
@@ -168,7 +166,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
     def ready(request: Request):
         """Readiness: 200 when the service can do what IT IS CONFIGURED to do. 503 only if a database is configured but unreachable."""
         gw = request.app.state.gw
-        info = {"database": db_state(gw), "signIn": bool(gw.store is not None and settings.github_configured)}
+        info = {"database": "connected" if gw.store is not None else ("unreachable" if settings.database_configured else "not configured")}
         if gw.store is not None:
             try:
                 gw.store.ping()
@@ -178,35 +176,18 @@ def create_app(state: AppState | None = None) -> FastAPI:
             return JSONResponse({"status": "unavailable", **info}, status_code=503)
         return {"status": "ready" if gw.store is not None else "setup-required", **info}
 
-    @app.get("/api/status", include_in_schema=False)
-    def status(request: Request):
-        gw = request.app.state.gw
-        feats = {"database": gw.store is not None, "signIn": bool(gw.store is not None and settings.github_configured), "payments": bool(gw.store is not None and gw.payments_active()),
-                 "email": bool(gw.store is not None and gw.integrations.active("email")), "emailAuth": bool(gw.store is not None and gw.mailer.available()), "redis": bool(gw.store is not None and gw.integrations.active("redis"))}
-        return ok(request, {"api": "operational", "upstream": gw.upstream.health(), "version": __version__, "features": feats,
-                            "setup": None if feats["signIn"] else ("Set DATABASE_URL" if gw.store is None else "Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET") + " to enable sign-in."})
-
-    @app.get("/api/plans", include_in_schema=False)
-    def plans(request: Request):
-        gw = request.app.state.gw
-        rows = sorted(gw.store.query("plans", limit=10), key=lambda p: p["order"]) if gw.store is not None else DEFAULT_PLANS  # works with no database
-        return ok(request, [p for p in rows if p.get("available", True)])
-
-    app.include_router(public_router)
-    app.include_router(media_router)
-    app.include_router(auth_router)
-    app.include_router(local_auth_router)
-    app.include_router(console_router)
-    app.include_router(admin_router)
-    app.include_router(billing_router)
+    for r in (site_router, public_router, media_router, auth_router, local_auth_router, console_router, admin_router):
+        app.include_router(r)
 
     def _openapi():
         if not app.openapi_schema:
             full = get_openapi(title="Nex Movie API", version=__version__, routes=app.routes,
-                               description="Authenticate with the X-API-Key header. Responses use a {success,data,meta} envelope.")
+                               description="Authenticate with 'X-API-Key: <key>' or 'Authorization: Bearer <key>'. Free and unlimited. Responses use a {success,data,meta} envelope.")
             full["paths"] = {p: v for p, v in full["paths"].items() if p.startswith("/api/v1/")}
-            full.setdefault("components", {}).setdefault("securitySchemes", {})["ApiKey"] = {"type": "apiKey", "in": "header", "name": "X-API-Key"}
-            full["security"] = [{"ApiKey": []}]
+            sch = full.setdefault("components", {}).setdefault("securitySchemes", {})
+            sch["ApiKey"] = {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+            sch["Bearer"] = {"type": "http", "scheme": "bearer"}
+            full["security"] = [{"ApiKey": []}, {"Bearer": []}]
             app.openapi_schema = full
         return app.openapi_schema
 
